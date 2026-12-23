@@ -35,6 +35,9 @@
 #define REG_OFFSET   0x0e
 #define REG_OFFSET_MODE BIT(7)
 
+#define REG_TMR_CLKOUT_CTRL 0x0f
+#define REG_TMR_CLKOUT_CTRL_COF_OFF (7 << 3) /* CLKOUT disabled */
+
 static int pcf8523_read(struct i2c_client *client, u8 reg, u8 *valuep)
 {
 	struct i2c_msg msgs[2];
@@ -351,6 +354,15 @@ static int pcf8523_probe(struct i2c_client *client,
 	if (err < 0)
 		dev_warn(&client->dev, "failed to set xtal load capacitance: %d",
 			 err);
+
+	/*
+	 * The part drives 32.768 kHz on INT1/CLKOUT after power-on. The board
+	 * does not use that clock, and generating it drains the backup cell.
+	 */
+	err = pcf8523_write(client, REG_TMR_CLKOUT_CTRL,
+			    REG_TMR_CLKOUT_CTRL_COF_OFF);
+	if (err < 0)
+		dev_warn(&client->dev, "failed to disable CLKOUT: %d\n", err);
 
 	err = pcf8523_set_pm(client, 0);
 	if (err < 0)
