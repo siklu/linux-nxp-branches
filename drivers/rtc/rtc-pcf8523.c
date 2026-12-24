@@ -147,10 +147,11 @@ static bool pcf8523_switchover_enabled(u8 control3)
 
 /*
  * Turns the battery switch-over on or off, with battery low detection on in both
- * cases, and logs a change. The register keeps the setting for as long as the
- * part has a supply, the backup cell included.
+ * cases, and logs a change with its reason. The register keeps the setting for as
+ * long as the part has a supply, the backup cell included.
  */
-static int pcf8523_set_switchover(struct i2c_client *client, bool enable)
+static int pcf8523_set_switchover(struct i2c_client *client, bool enable,
+				  const char *reason)
 {
 	u8 value;
 	int err;
@@ -166,8 +167,8 @@ static int pcf8523_set_switchover(struct i2c_client *client, bool enable)
 	if (err < 0)
 		return err;
 
-	dev_info(&client->dev, "battery switch-over %s\n",
-		 enable ? "enabled" : "disabled");
+	dev_info(&client->dev, "battery switch-over %s: %s\n",
+		 enable ? "enabled" : "disabled", reason);
 
 	return 0;
 }
@@ -208,7 +209,8 @@ static ssize_t battery_switchover_store(struct device *dev,
 	if (err)
 		return err;
 
-	err = pcf8523_set_switchover(to_i2c_client(dev), enable);
+	err = pcf8523_set_switchover(to_i2c_client(dev), enable,
+				     "requested by user space");
 	if (err < 0)
 		return err;
 
@@ -274,8 +276,8 @@ static int pcf8523_rtc_read_time(struct device *dev, struct rtc_time *tm)
 		 * A part that switches over to a depleted cell stops
 		 * acknowledging its address for the whole next boot.
 		 */
-		pcf8523_set_switchover(client, false);
-		dev_err(dev, "low voltage detected, time is unreliable\n");
+		pcf8523_set_switchover(client, false,
+				       "the backup battery is low");
 		return -EINVAL;
 	}
 
