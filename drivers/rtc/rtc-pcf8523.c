@@ -35,6 +35,13 @@
 #define REG_OFFSET   0x0e
 #define REG_OFFSET_MODE BIT(7)
 
+#define REG_TMR_CLKOUT_CTRL 0x0f
+#define REG_TMR_CLKOUT_CTRL_COF_OFF (7 << 3) /* CLKOUT disabled */
+
+struct pcf8523 {
+	int battery_low; /* last flag read_time saw, -1 before the first read */
+};
+
 static int pcf8523_read(struct i2c_client *client, u8 reg, u8 *valuep)
 {
 	struct i2c_msg msgs[2];
@@ -146,12 +153,11 @@ static bool pcf8523_switchover_enabled(u8 control3)
 }
 
 /*
- * Turns the battery switch-over on or off, with battery low detection on in both
- * cases, and logs a change with its reason. The register keeps the setting for as
- * long as the part has a supply, the backup cell included.
+ * Turns the battery switch-over off and keeps battery low detection on. The
+ * register keeps the setting for as long as the part has a supply, the backup
+ * cell included.
  */
-static int pcf8523_set_switchover(struct i2c_client *client, bool enable,
-				  const char *reason)
+static int pcf8523_disable_switchover(struct i2c_client *client)
 {
 	u8 value;
 	int err;
@@ -160,15 +166,14 @@ static int pcf8523_set_switchover(struct i2c_client *client, bool enable,
 	if (err < 0)
 		return err;
 
-	if (pcf8523_switchover_enabled(value) == enable)
+	if (!pcf8523_switchover_enabled(value))
 		return 0;
 
-	err = pcf8523_set_pm(client, enable ? 0 : REG_CONTROL3_PM_VDD);
+	err = pcf8523_set_pm(client, REG_CONTROL3_PM_VDD);
 	if (err < 0)
 		return err;
 
-	dev_info(&client->dev, "battery switch-over %s: %s\n",
-		 enable ? "enabled" : "disabled", reason);
+	dev_info(&client->dev, "battery switch-over disabled: the backup battery is low\n");
 
 	return 0;
 }
@@ -198,25 +203,7 @@ static ssize_t battery_switchover_show(struct device *dev,
 	return sprintf(buf, "%d\n", pcf8523_switchover_enabled(value));
 }
 
-static ssize_t battery_switchover_store(struct device *dev,
-					struct device_attribute *attr,
-					const char *buf, size_t count)
-{
-	bool enable;
-	int err;
-
-	err = kstrtobool(buf, &enable);
-	if (err)
-		return err;
-
-	err = pcf8523_set_switchover(to_i2c_client(dev), enable,
-				     "requested by user space");
-	if (err < 0)
-		return err;
-
-	return count;
-}
-static DEVICE_ATTR_RW(battery_switchover);
+static DEVICE_ATTR_RO(battery_switchover);
 
 static struct attribute *pcf8523_attrs[] = {
 	&dev_attr_battery_low.attr,
@@ -264,20 +251,27 @@ static int pcf8523_start_rtc(struct i2c_client *client)
 static int pcf8523_rtc_read_time(struct device *dev, struct rtc_time *tm)
 {
 	struct i2c_client *client = to_i2c_client(dev);
+	struct pcf8523 *pcf8523 = i2c_get_clientdata(client);
 	u8 start = REG_SECONDS, regs[7];
 	struct i2c_msg msgs[2];
 	int err;
 
 	err = pcf8523_voltage_low(client);
-	if (err < 0) {
+	if (err < 0)
 		return err;
-	} else if (err > 0) {
+
+	if (err != pcf8523->battery_low) {
+		pcf8523->battery_low = err;
+		dev_info(&client->dev, "the backup battery reads %s\n",
+			 err ? "low" : "good");
+	}
+
+	if (err > 0) {
 		/*
 		 * A part that switches over to a depleted cell stops
 		 * acknowledging its address for the whole next boot.
 		 */
-		pcf8523_set_switchover(client, false,
-				       "the backup battery is low");
+		pcf8523_disable_switchover(client);
 		return -EINVAL;
 	}
 
@@ -431,13 +425,21 @@ static const struct rtc_class_ops pcf8523_rtc_ops = {
 static int pcf8523_probe(struct i2c_client *client,
 			 const struct i2c_device_id *id)
 {
+	struct pcf8523 *pcf8523;
 	struct rtc_device *rtc;
+	u8 control3, clkout;
 	bool enabled;
-	u8 control3;
 	int err;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
 		return -ENODEV;
+
+	pcf8523 = devm_kzalloc(&client->dev, sizeof(*pcf8523), GFP_KERNEL);
+	if (!pcf8523)
+		return -ENOMEM;
+
+	pcf8523->battery_low = -1;
+	i2c_set_clientdata(client, pcf8523);
 
 	err = pcf8523_load_capacitance(client);
 	if (err < 0)
@@ -449,10 +451,21 @@ static int pcf8523_probe(struct i2c_client *client,
 		return err;
 
 	/*
-	 * Keep the switch-over as found and turn battery low detection on. A part
-	 * that lost its supply comes up with the switch-over off. User space turns
-	 * it on through battery_switchover once the cell has proved good: the
-	 * datasheet names no time after which battery low detection is valid.
+	 * The part drives 32.768 kHz on INT1/CLKOUT after power-on. The board
+	 * does not use that clock, and generating it drains the backup cell.
+	 * A newer U-Boot has turned it off already.
+	 */
+	err = pcf8523_read(client, REG_TMR_CLKOUT_CTRL, &clkout);
+	if (!err && clkout != REG_TMR_CLKOUT_CTRL_COF_OFF)
+		err = pcf8523_write(client, REG_TMR_CLKOUT_CTRL,
+				    REG_TMR_CLKOUT_CTRL_COF_OFF);
+	if (err < 0)
+		dev_warn(&client->dev, "failed to disable CLKOUT: %d\n", err);
+
+	/*
+	 * Keep the switch-over as found and turn battery low detection on.
+	 * U-Boot decides once per boot whether to turn the switch-over on; the
+	 * driver only turns it off, when the cell reads low.
 	 */
 	enabled = pcf8523_switchover_enabled(control3);
 	err = pcf8523_set_pm(client, enabled ? 0 : REG_CONTROL3_PM_VDD);
