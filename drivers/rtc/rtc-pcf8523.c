@@ -39,7 +39,7 @@
 #define REG_TMR_CLKOUT_CTRL_COF_OFF (7 << 3) /* CLKOUT disabled */
 
 struct pcf8523 {
-	int battery_low; /* last flag read_time saw, -1 before the first read */
+	int battery_low; /* last flag read_time saw */
 };
 
 static int pcf8523_read(struct i2c_client *client, u8 reg, u8 *valuep)
@@ -129,24 +129,6 @@ static int pcf8523_load_capacitance(struct i2c_client *client)
 	return err;
 }
 
-static int pcf8523_set_pm(struct i2c_client *client, u8 pm)
-{
-	u8 value;
-	int err;
-
-	err = pcf8523_read(client, REG_CONTROL3, &value);
-	if (err < 0)
-		return err;
-
-	value = (value & ~REG_CONTROL3_PM_MASK) | pm;
-
-	err = pcf8523_write(client, REG_CONTROL3, value);
-	if (err < 0)
-		return err;
-
-	return 0;
-}
-
 static bool pcf8523_switchover_enabled(u8 control3)
 {
 	return !(control3 & REG_CONTROL3_PM_VDD);
@@ -154,8 +136,8 @@ static bool pcf8523_switchover_enabled(u8 control3)
 
 /*
  * Turns the battery switch-over off and keeps battery low detection on. The
- * register keeps the setting for as long as the part has a supply, the backup
- * cell included.
+ * part then loses its registers with the main supply; its power-on default has
+ * the switch-over off too.
  */
 static int pcf8523_disable_switchover(struct i2c_client *client)
 {
@@ -166,10 +148,12 @@ static int pcf8523_disable_switchover(struct i2c_client *client)
 	if (err < 0)
 		return err;
 
-	if (!pcf8523_switchover_enabled(value))
+	/* One corrupted read of the flag must not cost a good cell its setting. */
+	if (!(value & REG_CONTROL3_BLF) || !pcf8523_switchover_enabled(value))
 		return 0;
 
-	err = pcf8523_set_pm(client, REG_CONTROL3_PM_VDD);
+	err = pcf8523_write(client, REG_CONTROL3,
+			    (value & ~REG_CONTROL3_PM_MASK) | REG_CONTROL3_PM_VDD);
 	if (err < 0)
 		return err;
 
@@ -267,11 +251,18 @@ static int pcf8523_rtc_read_time(struct device *dev, struct rtc_time *tm)
 	}
 
 	if (err > 0) {
+		/* The production and RMA stations look for this text in dmesg. */
+		dev_err(dev, "low voltage detected, time is unreliable\n");
+
 		/*
 		 * A part that switches over to a depleted cell stops
 		 * acknowledging its address for the whole next boot.
 		 */
-		pcf8523_disable_switchover(client);
+		err = pcf8523_disable_switchover(client);
+		if (err < 0)
+			dev_warn(&client->dev,
+				 "failed to disable the battery switch-over: %d\n",
+				 err);
 		return -EINVAL;
 	}
 
@@ -427,7 +418,7 @@ static int pcf8523_probe(struct i2c_client *client,
 {
 	struct pcf8523 *pcf8523;
 	struct rtc_device *rtc;
-	u8 control3, clkout;
+	u8 control3, clkout, value;
 	bool enabled;
 	int err;
 
@@ -438,7 +429,6 @@ static int pcf8523_probe(struct i2c_client *client,
 	if (!pcf8523)
 		return -ENOMEM;
 
-	pcf8523->battery_low = -1;
 	i2c_set_clientdata(client, pcf8523);
 
 	err = pcf8523_load_capacitance(client);
@@ -453,7 +443,8 @@ static int pcf8523_probe(struct i2c_client *client,
 	/*
 	 * The part drives 32.768 kHz on INT1/CLKOUT after power-on. The board
 	 * does not use that clock, and generating it drains the backup cell.
-	 * A newer U-Boot has turned it off already.
+	 * A newer U-Boot has turned it off already. The value stops both timers
+	 * too; the driver does not use them.
 	 */
 	err = pcf8523_read(client, REG_TMR_CLKOUT_CTRL, &clkout);
 	if (!err && clkout != REG_TMR_CLKOUT_CTRL_COF_OFF)
@@ -465,12 +456,17 @@ static int pcf8523_probe(struct i2c_client *client,
 	/*
 	 * Keep the switch-over as found and turn battery low detection on.
 	 * U-Boot decides once per boot whether to turn the switch-over on; the
-	 * driver only turns it off, when the cell reads low.
+	 * driver only turns it off, when the cell reads low. With a U-Boot that
+	 * does not decide it stays off from then on, for a good cell too.
 	 */
 	enabled = pcf8523_switchover_enabled(control3);
-	err = pcf8523_set_pm(client, enabled ? 0 : REG_CONTROL3_PM_VDD);
-	if (err < 0)
-		return err;
+	value = (control3 & ~REG_CONTROL3_PM_MASK) |
+		(enabled ? 0 : REG_CONTROL3_PM_VDD);
+	if (value != control3) {
+		err = pcf8523_write(client, REG_CONTROL3, value);
+		if (err < 0)
+			return err;
+	}
 
 	dev_info(&client->dev, "Control_3 was 0x%02x, battery switch-over is %s\n",
 		 control3, enabled ? "enabled" : "disabled");
